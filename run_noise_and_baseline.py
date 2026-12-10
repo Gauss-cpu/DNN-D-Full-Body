@@ -17,10 +17,6 @@ DOF = 45
 SEQ_LEN = 10
 ALPHA_BASE = 0.2
 
-# ==========================================================
-# 加载网络与引擎 (复用你现有的类，直接内联进来防报错)
-# ==========================================================
-# 如果你目录下有这些类，可以直接 import；为了防止路径找不到，这里精简实现
 from run_ablation import TrueRigidBodyEngine, AnyDOFDNN, DNND_DeltaDynamics, layer1_denoise
 
 
@@ -38,8 +34,6 @@ def evaluate_pipeline(q_target_full, q_init, qd_init, engine, res_model, scalers
         qdd_target[t] = 0.8 * qdd_target[t - 1] + 0.2 * raw_qdd  # 低通滤波
         qdd_target[t] = np.clip(qdd_target[t], -15.0, 15.0)
 
-    # 【重要】为了防止过大的 PD 掩盖前馈的差异，这里故意降低增益
-    # 这就是论文中用来暴露“二阶差分放大噪声”的关键策略
     base_Kp = np.ones(DOF) * 200.0
     base_Kp[0:9] = 300.0;
     base_Kp[9:27] = 100.0;
@@ -110,7 +104,7 @@ def evaluate_pipeline(q_target_full, q_init, qd_init, engine, res_model, scalers
 
 
 if __name__ == "__main__":
-    print("🚀 运行真实噪声鲁棒性与基线对比实验...")
+    print("Running noise and baseline experiment...")
     data = np.load(SAVE_DIR / "full_body_dataset.npz")
     q_gt_full = data["q_gt"]
     start_idx = 1000
@@ -130,8 +124,7 @@ if __name__ == "__main__":
     with open(SAVE_DIR / "scalers_full_body.pkl", "rb") as f:
         scalers = pickle.load(f)
 
-    print("\n--- 1. 基线对比: Savitzky-Golay + 二阶差分 + PD ---")
-    print("(注：由于二阶差分在强噪声下极其放大，基线会迅速崩溃)")
+    print("\n--- 1. Baseline: Savitzky-Golay + Second derivative + PD ---")
     for sigma in noise_levels:
         q_raw_noisy = q_gt + np.random.normal(0, sigma, q_gt.shape)
         q_sg = np.zeros_like(q_raw_noisy)
@@ -142,15 +135,13 @@ if __name__ == "__main__":
                                               use_residual=False)
         print(f"Noise sigma={sigma * 180 / np.pi:.1f} deg | SG-PD Max Error: {max_e:6.2f} deg, RMSE: {rmse:5.2f} deg")
 
-    print("\n--- 2. 我们的架构: DNN-D + Physics-Residual ---")
-    print("(注：DNN-D 通过预测增量规避二阶差分，保持极高稳定性)")
+    print("\n--- 2. Ours: DNN-D + Physics-Residual ---")
     for sigma in noise_levels:
         q_raw_noisy = q_gt + np.random.normal(0, sigma, q_gt.shape)
-        # 真正的接入 layer1_denoise
         q_clean = layer1_denoise(q_raw_noisy, dnnd_model, engine, use_dnnd=True)
 
         max_e, rmse, _, _ = evaluate_pipeline(q_clean, q_clean[0], np.zeros(DOF), engine, res_model, scalers,
                                               use_residual=True)
         print(f"Noise sigma={sigma * 180 / np.pi:.1f} deg | Ours    Max Error: {max_e:6.2f} deg, RMSE: {rmse:5.2f} deg")
 
-    print("\n✅ 实验结束！")
+    print("\nExperiment completed！")
