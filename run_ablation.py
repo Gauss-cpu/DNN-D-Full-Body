@@ -16,10 +16,6 @@ DOF = 45
 SEQ_LEN = 10
 ALPHA_BASE = 0.2
 
-
-# ==========================================================
-# 网络定义
-# ==========================================================
 class DNND_DeltaDynamics(nn.Module):
     def __init__(self, dof=45, seq_len=10, d_model=64, nhead=4):
         super().__init__()
@@ -55,10 +51,6 @@ class AnyDOFDNN(nn.Module):
         out = self.decoder(x, memory)
         return self.output_head(out[:, -1, :])
 
-
-# ==========================================================
-# 物理引擎 (带接触开关)
-# ==========================================================
 def rot_x(a): return np.array([[1, 0, 0], [0, np.cos(a), -np.sin(a)], [0, np.sin(a), np.cos(a)]])
 
 
@@ -72,7 +64,7 @@ class TrueRigidBodyEngine:
     def __init__(self, dof, dt=0.01, use_contact=True):
         self.dof = dof
         self.dt = dt
-        self.use_contact = use_contact  # 【消融开关】
+        self.use_contact = use_contact 
         self.masses = np.array([10.0, 10.0, 2.0, 1.5, 1.0, 0.5, 1.5, 1.0, 0.5, 5.0, 3.0, 1.0, 5.0, 3.0, 1.0])
         self.g = 9.81
         self.damping = 2.0
@@ -158,7 +150,6 @@ class TrueRigidBodyEngine:
                 J.append(np.eye(self.dof)[i]);
                 b.append(0.0)
 
-        # 【消融开关】: 是否加地面接触约束
         if self.use_contact:
             positions = self.forward_kinematics(q)
             left_foot_y = positions[11, 1]
@@ -199,15 +190,11 @@ class TrueRigidBodyEngine:
         return q_new, v_new
 
 
-# ==========================================================
-# Layer 1: 净化层 (带消融开关)
-# ==========================================================
 def layer1_denoise(q_raw_obs, dnnd_model, engine, use_dnnd=True, use_purification=True, use_anchoring=True):
     T = len(q_raw_obs)
     q_raw = q_raw_obs.copy()
     q_hat = np.zeros_like(q_raw)
 
-    # 【消融开关】: 如果不用净化层，直接返回原始带噪数据
     if not use_purification:
         return q_raw_obs
 
@@ -230,7 +217,6 @@ def layer1_denoise(q_raw_obs, dnnd_model, engine, use_dnnd=True, use_purificatio
             xb = torch.FloatTensor(window).unsqueeze(0).to(DEVICE)
             delta_q_hat = dnnd_model(xb).cpu().numpy()[0]
 
-            # 【消融开关】: 动态锚定 vs 固定锚定
             if use_anchoring:
                 accel_norm = np.linalg.norm(q_raw[t] - 2 * q_raw[t - 1] + q_raw[t - 2])
                 dynamic_alpha = 0.05 if accel_norm > 0.2 else ALPHA_BASE
@@ -243,9 +229,6 @@ def layer1_denoise(q_raw_obs, dnnd_model, engine, use_dnnd=True, use_purificatio
     return q_hat
 
 
-# ==========================================================
-# 主控实验函数
-# ==========================================================
 def run_experiment(config):
     data = np.load(SAVE_DIR / "full_body_dataset.npz")
     q_gt_full = data["q_gt"]
@@ -301,7 +284,6 @@ def run_experiment(config):
     for _ in range(SEQ_LEN):
         state_history.append(init_state.copy())
 
-    # 【重要】为了让消融差异明显，基础 PD 增益设置偏低，避免掩盖前馈误差
     base_Kp = np.ones(DOF) * 200.0
     base_Kp[0:9] = 300.0;
     base_Kp[9:27] = 100.0;
@@ -334,7 +316,6 @@ def run_experiment(config):
         M = engine.compute_mass_matrix(q_tgt)
         tau_analytic_inertial = M @ qdd_tgt if config.get('use_inertial', True) else np.zeros(DOF)
 
-        # 组合前馈
         tau_ff = np.clip(tau_gravity + tau_analytic_inertial + tau_residual * config.get('res_weight', 0.5), -800.0,
                          800.0)
 
@@ -342,7 +323,6 @@ def run_experiment(config):
             v_err = qd_tgt - qd
             pos_error = np.abs(q_tgt - q)
 
-            # 【消融开关】: 自适应阻抗 vs 固定阻抗
             if config.get('use_adaptive_impedance', True):
                 dynamic_Kp = base_Kp * (1.0 + np.clip(pos_error * 2.0, 0.0, 1.0))
                 dynamic_Kd = base_Kd * (1.0 + np.clip(np.abs(qd) * 1.0, 0.0, 0.5))
@@ -364,9 +344,6 @@ def run_experiment(config):
 
 
 if __name__ == "__main__":
-    # ==========================================================
-    # 定义所有消融配置
-    # ==========================================================
     configs = {
         "1. Ours (Full Model)": {
             "use_dnnd": True, "use_purification": True, "use_anchoring": True,
@@ -405,16 +382,16 @@ if __name__ == "__main__":
         }
     }
 
-    print("🚀 开始运行完整消融实验 (seq=100, 物理子步=3)\n")
+    print("Starting ablation test\n")
     results = {}
 
     for name, cfg in configs.items():
-        print(f"正在测试: {name} ...")
+        print(f"testing: {name} ...")
         err = run_experiment(cfg)
         results[name] = err
         print(f"  -> Max Error: {err:.2f}°")
 
-    print("\n\n✅ 消融实验完成！请将以下 Markdown 表格直接复制到论文中：\n")
+    print("\n\nAblation test completed\n")
     print("| Configuration | Max Error (°) | Stability |")
     print("| :--- | :---: | :---: |")
     for name, err in results.items():
