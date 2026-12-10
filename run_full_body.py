@@ -27,9 +27,6 @@ plt.rcParams.update({
 })
 
 
-# ==========================================================
-# 网络定义
-# ==========================================================
 class DNND_DeltaDynamics(nn.Module):
     def __init__(self, dof=45, seq_len=10, d_model=64, nhead=4):
         super().__init__()
@@ -66,9 +63,6 @@ class AnyDOFDNN(nn.Module):
         return self.output_head(out[:, -1, :])
 
 
-# ==========================================================
-# 物理引擎
-# ==========================================================
 def rot_x(a): return np.array([[1, 0, 0], [0, np.cos(a), -np.sin(a)], [0, np.sin(a), np.cos(a)]])
 
 
@@ -90,7 +84,6 @@ class TrueRigidBodyEngine:
         self.q_min = np.full(dof, -np.pi * 0.9)
         self.q_max = np.full(dof, np.pi * 0.9)
 
-        # 地面接触参数
         self.ground_height = 0.0
         self.friction_coeff = 0.8
 
@@ -172,7 +165,6 @@ class TrueRigidBodyEngine:
 
         J, b = [], []
 
-        # 1. 关节限位约束 (Joint Limits)
         for i in range(self.dof):
             if q[i] >= self.q_max[i] and v_free[i] > 0:
                 row = np.zeros(self.dof);
@@ -185,7 +177,6 @@ class TrueRigidBodyEngine:
                 J.append(row);
                 b.append(0.0)
 
-        # 2. 地面接触约束 (Ground Contact)
         positions = self.forward_kinematics(q)
         left_foot_y = positions[11, 1]
         right_foot_y = positions[14, 1]
@@ -200,7 +191,6 @@ class TrueRigidBodyEngine:
             J_left_y[i] = (pos_eps[11, 1] - positions[11, 1]) / eps
             J_right_y[i] = (pos_eps[14, 1] - positions[14, 1]) / eps
 
-        # 稍微放宽一下地面检测阈值 (0.02) 以容忍数据初始化误差
         if left_foot_y <= self.ground_height + 0.02:
             if J_left_y @ v_free < 0:
                 J.append(J_left_y)
@@ -211,7 +201,6 @@ class TrueRigidBodyEngine:
                 J.append(J_right_y)
                 b.append(0.0)
 
-        # 3. 求解 KKT 系统
         if len(J) == 0:
             v_new = v_free
         else:
@@ -233,23 +222,16 @@ class TrueRigidBodyEngine:
         q_new = np.clip(q + self.dt * v_new, self.q_min, self.q_max)
         return q_new, v_new
 
-
-# ==========================================================
-# Layer 1: 包含警惕机制的 DNN-D (动态锚定 + 剧烈动作感知冷启动)
-# ==========================================================
 def layer1_dnnd_denoise(q_raw_obs, dnnd_model, engine):
     T = len(q_raw_obs)
     q_raw = q_raw_obs.copy()
     q_hat = np.zeros_like(q_raw)
 
     q_hat[0] = q_raw[0]
-    # 1. 物理引擎的“警惕”：冷启动感知突变
     for t in range(1, min(10, T)):
         qd = np.zeros(DOF)
-        # 计算当前的速度（动作剧烈程度）
         velocity_norm = np.linalg.norm(q_raw[t] - q_raw[t - 1])
 
-        # 如果动作剧烈，引导力放大 5 倍，猛推一把，绝不留滞后
         k_guide = 500.0 if velocity_norm > 0.1 else 100.0
         tau_guide = k_guide * (q_raw[t] - q_raw[t - 1]) - 20.0 * qd
 
@@ -257,22 +239,17 @@ def layer1_dnnd_denoise(q_raw_obs, dnnd_model, engine):
         q_raw[t] = q_new
         q_hat[t] = q_new
 
-    # 2. 自回归生成 + 动态视觉锚定
     with torch.no_grad():
         for t in range(10, T):
             window = q_hat[t - SEQ_LEN: t]
             xb = torch.FloatTensor(window).unsqueeze(0).to(DEVICE)
             delta_q_hat = dnnd_model(xb).cpu().numpy()[0]
 
-            # 编码器的“警惕”：根据动作剧烈程度动态调整 alpha
-            # 如果当前观测变化剧烈，说明视觉噪声大，必须多信网络预测，降低 alpha
             accel_norm = np.linalg.norm(q_raw[t] - 2 * q_raw[t - 1] + q_raw[t - 2])
 
             if accel_norm > 0.2:
-                # 剧烈运动，不信任视觉，alpha 降为 0.05
                 dynamic_alpha = 0.05
             else:
-                # 平缓运动，相信视觉，alpha 回归 0.2
                 dynamic_alpha = ALPHA_BASE
 
             q_accum = q_hat[t - 1] + delta_q_hat
@@ -280,12 +257,8 @@ def layer1_dnnd_denoise(q_raw_obs, dnnd_model, engine):
 
     return q_hat
 
-
-# ==========================================================
-# 主流程
-# ==========================================================
 if __name__ == "__main__":
-    print("🏋️ 加载模型与数据集...")
+    print("loading dataset and model...")
     dnnd_delta = DNND_DeltaDynamics(dof=DOF, seq_len=SEQ_LEN).to(DEVICE)
     dnnd_delta.load_state_dict(torch.load(SAVE_DIR / "dnnd_delta.pt", map_location=DEVICE))
     dnnd_delta.eval()
@@ -310,7 +283,7 @@ if __name__ == "__main__":
 
     engine = TrueRigidBodyEngine(dof=DOF, dt=dt / 3.0)
 
-    print("\n[Layer 1] 警惕型物理冷启动 + 动态视觉锚定 ...")
+    print("\nProgressing layer 1 ...")
     q_clean = layer1_dnnd_denoise(q_raw_obs, dnnd_delta, engine)
 
     qd_target = np.zeros_like(q_clean)
@@ -323,7 +296,7 @@ if __name__ == "__main__":
         qdd_target[t] = 0.8 * qdd_target[t - 1] + 0.2 * raw_qdd
         qdd_target[t] = np.clip(qdd_target[t], -15.0, 15.0)
 
-    print("\n[Layer 2 & 3] 解析惯性前馈 + 闭环执行 ...")
+    print("\nProgressing layer 2 and 3 ...")
 
     Kp_base = np.ones(DOF) * 800.0
     Kp_base[0:9] = 1000.0;
@@ -366,17 +339,13 @@ if __name__ == "__main__":
                 tau_res_norm = dnn_res(torch.FloatTensor(seq_norm).to(DEVICE)).cpu().numpy()[0]
             tau_residual = tau_res_norm * scaler_Y.scale_ + scaler_Y.mean_
 
-        # 解析物理的正面硬刚：如果步态剧烈（加速度大），直接算 M * qdd 作为前馈主力
         M = engine.compute_mass_matrix(q_tgt)
         tau_analytic_inertial = M @ qdd_tgt
 
-        # 动作越剧烈，越相信解析惯性力，越不信任残差网络
         intensity = np.linalg.norm(qdd_tgt)
         if intensity > 5.0:
-            # 剧烈运动：解析惯性力全开，残差降权至 0.1
             tau_ff = np.clip(tau_gravity + tau_analytic_inertial + tau_residual * 0.1, -800.0, 800.0)
         else:
-            # 平缓运动：依赖残差网络补偿非线性项
             tau_ff = np.clip(tau_gravity + tau_residual, -800.0, 800.0)
 
         for _ in range(3):
@@ -399,10 +368,7 @@ if __name__ == "__main__":
     q_sim = np.array(q_sim_history)
     q_gt = q_clean
 
-    # ==========================================================
-    # 诊断图表绘制
-    # ==========================================================
-    print("\n✅ 仿真完成！正在生成论文级诊断图表...")
+    print("\nGenerating diagonosis graph...")
     t_arr = np.arange(seq_len) * dt
     fig, axes = plt.subplots(3, 1, figsize=(16, 14))
 
@@ -439,5 +405,5 @@ if __name__ == "__main__":
     plt.tight_layout()
     save_path = SAVE_DIR / "full_body_diagnostics_final_paper.png"
     plt.savefig(save_path, dpi=300, bbox_inches='tight')
-    print(f"✅ 论文级图表已保存至: {save_path.name}")
+    print(f"Graph saved to: {save_path.name}")
     plt.show()
